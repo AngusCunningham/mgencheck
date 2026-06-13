@@ -47,42 +47,12 @@ impl Engine {
 
     pub fn wait_for(&mut self, target: &str) -> Vec<String> {
         let mut lines = Vec::new();
-        let mut buf = String::new();
 
         loop {
             let buf = self.read_line().expect("Engine disconnected");
+            lines.push(buf.clone());
             if buf == target {
                 break;
-            }
-            lines.push(buf);
-        }
-
-        lines
-    }
-
-    pub fn collect_lines(&mut self, target: &str) -> Vec<String> {
-        let mut lines = Vec::new();
-        let mut buf = String::new();
-
-        loop {
-            buf.clear();
-
-            match self.reader.read_line(&mut buf) {
-                Ok(0) => break,
-                Ok(_) => {
-                    let line = buf.trim().to_string();
-                    if !line.is_empty() {
-                        lines.push(line);
-                    }
-                }
-                Err(_) => break,
-            }
-
-            // IMPORTANT: break immediately if no more buffered data
-            if let Ok(available) = self.reader.fill_buf() {
-                if available.is_empty() {
-                    break;
-                }
             }
         }
 

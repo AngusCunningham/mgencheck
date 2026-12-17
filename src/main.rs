@@ -9,7 +9,7 @@ mod io;
 
 const REFERENCE_ENGINE: &str = "stockfish";
 const DEVELOPMENT_ENGINE: &str =
-    r"C:\Users\Angus\Development\Rust\laoch-rust\target\debug\laoch.exe";
+    r"C:\Users\Angus\Development\Rust\laoch-rust\target\release\laoch.exe";
 
 fn main() {
     let uci_mv_regex = Regex::new("^[a-h][1-8][a-h][1-8][qrnb]?:.*").expect("Invalid regex format");
@@ -41,11 +41,11 @@ fn main() {
         let depth: u8 = depth_str.parse().unwrap_or(1);
 
         if initial_fen == "startpos" {
-            ref_eng.send("position startpos");
-            dev_eng.send("position startpos");
+            ref_eng.send(&format!("position startpos"));
+            dev_eng.send(&format!("position startpos"));
         } else {
-            ref_eng.send(&format!("position fen {}", initial_fen));
-            dev_eng.send(&format!("position fen {}", initial_fen));
+            ref_eng.send(&format!("position fen {initial_fen}"));
+            dev_eng.send(&format!("position fen {initial_fen}"));
         }
         sync_engines(&mut ref_eng, &mut dev_eng);
         print!("\nQuerying reference moves from {}\n", initial_fen);
@@ -55,7 +55,11 @@ fn main() {
         ref_mvs.retain(|s| uci_mv_regex.is_match(s));
         ref_mvs.sort();
 
-        print!("Reference moves from {} are:\n", initial_fen);
+        print!(
+            "Reference {} moves from {} are:\n",
+            ref_mvs.len(),
+            initial_fen
+        );
         for line in &ref_mvs {
             print!("{}\n", line);
         }
@@ -67,7 +71,11 @@ fn main() {
         dev_mvs.retain(|s| uci_mv_regex.is_match(s));
         dev_mvs.sort();
 
-        print!("Your engine's moves from {} are: \n", initial_fen);
+        print!(
+            "Your engine's {} moves from {} are: \n",
+            dev_mvs.len(),
+            initial_fen
+        );
         for line in &dev_mvs {
             print!("{}\n", line);
         }
@@ -94,35 +102,48 @@ fn main() {
             dev_map.insert(uci, count);
         }
 
+        let mut had_error = false;
         println!("\nDiagonistics for {initial_fen} to depth {depth}:");
         for (uci, &ref_count) in &ref_map {
             match dev_map.get(uci) {
                 Some(&dev_count) => {
                     if ref_count > dev_count {
                         println!(
-                            "Error on move '{uci}' - your engine finds too few ({dev_count}) positions for this move, should find {ref_count}"
+                            "Too few positions after: '{uci}' - your engine finds {dev_count}, should find {ref_count}"
                         );
+                        println!("  The issue lies in a deeper position");
+                        had_error = true;
                     } else if dev_count > ref_count {
                         println!(
-                            "Error on move '{uci}' - your engine finds too many ({dev_count}) positions for this move, should find {ref_count}"
+                            "Too many positions after: '{uci}' - your engine finds {dev_count}, should find {ref_count}"
                         );
+                        println!("  The issue lies in a deeper position");
+                        had_error = true;
                     }
                 }
                 None => {
-                    println!(
-                        "Error on move '{uci}' - your engine does not find this move at all, but should find {ref_count} positions for it"
-                    );
+                    println!("Failed to find: '{uci}'");
+                    println!("  Your engine fails to generate this move from this root position");
+                    had_error = true;
                 }
             }
         }
 
         for (uci, &dev_count) in &dev_map {
             if !ref_map.contains_key(uci) {
-                println!(
-                    "Error on move '{uci}' - your engine should not find this move from this position at all, but found {dev_count} positions from it"
-                );
+                println!("Shouldn't have found: '{uci}'");
+                println!("  Your engine should not generate this move from this root position");
+                had_error = true;
             }
         }
+
+        if !had_error {
+            println!(
+                "\n\n ***No issues found with your engine's move generation for {initial_fen} with depth {depth}*** \n\n"
+            );
+        }
+
+        // auto debug continue
     }
 }
 

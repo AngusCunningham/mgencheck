@@ -1,158 +1,191 @@
-use std::collections::HashMap;
-
-use crate::engines::Engine;
-use crate::io::input_prompt;
-use regex::Regex;
-
+mod diagnose;
+mod divide;
 mod engines;
-mod io;
+mod perft;
+mod position;
+mod suite;
 
-const REFERENCE_ENGINE: &str = "stockfish";
-const DEVELOPMENT_ENGINE: &str =
-    r"C:\Users\Angus\Development\Rust\laoch-rust\target\release\laoch.exe";
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-fn main() {
-    let uci_mv_regex = Regex::new("^[a-h][1-8][a-h][1-8][qrnb]?:.*").expect("Invalid regex format");
+use clap::Parser;
+use engines::{Completion, Engine, PerftCommand};
+use position::Position;
 
-    // initialise reference engine and development engine
-    let mut ref_eng = Engine::new(REFERENCE_ENGINE.to_string());
-    let mut dev_eng = Engine::new(DEVELOPMENT_ENGINE.to_string());
+/// Test the built-in chess positions, or deepen one FEN until a mismatch.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Path to the UCI engine to check.
+    engine: PathBuf,
 
-    // synchronise engines
-    ref_eng.send("uci");
-    ref_eng.wait_for("uciok");
-    print!("Reference engine uci OK\n");
+    /// Check only this quoted FEN or "startpos", starting at depth 1.
+    #[arg(short, long)]
+    fen: Option<Position>,
 
-    dev_eng.send("uci");
-    dev_eng.wait_for("uciok");
-    print!("Development engine uci OK\n");
+    /// Maximum depth (suite defaults to 4, a single FEN deepens until stopped).
+    #[arg(short, long, value_parser = parse_depth)]
+    depth: Option<u8>,
 
+    // Keep old invocations working. These behaviours are now automatic.
+    #[arg(long, hide = true, conflicts_with_all = ["fen", "interactive"])]
+    suite: bool,
+
+    #[arg(long, hide = true)]
+    variations: bool,
+
+    #[arg(long, hide = true)]
+    probe: bool,
+
+    /// Prompt for positions and depths until quit or EOF.
+    #[arg(short, long)]
+    interactive: bool,
+
+    /// Include matching per-move counts in the report.
+    #[arg(short, long)]
+    verbose: bool,
+
+    /// Seconds allowed per divide, including the engine and reference.
+    #[arg(
+        long,
+        help_heading = "Advanced",
+        hide_short_help = true,
+        default_value_t = 30,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
+    timeout: u64,
+
+    /// Perft dialect used by your engine.
+    #[arg(
+        long,
+        help_heading = "Advanced",
+        hide_short_help = true,
+        value_enum,
+        default_value_t = PerftCommand::Auto
+    )]
+    engine_command: PerftCommand,
+
+    /// How to recognise a complete perft response.
+    #[arg(
+        long,
+        help_heading = "Advanced",
+        hide_short_help = true,
+        value_enum,
+        default_value_t = Completion::Auto
+    )]
+    completion: Completion,
+
+    /// Maximum diagnostic positions per run (per prompt in interactive mode).
+    #[arg(
+        long,
+        help_heading = "Advanced",
+        hide_short_help = true,
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    max_traces: u32,
+
+    /// Follow all branches with differing counts. This can be expensive.
+    #[arg(
+        long,
+        help_heading = "Advanced",
+        hide_short_help = true,
+        conflicts_with = "max_traces"
+    )]
+    all: bool,
+}
+
+type AppResult<T> = Result<T, Box<dyn std::error::Error>>;
+
+fn parse_depth(input: &str) -> Result<u8, String> {
+    input
+        .parse::<u8>()
+        .ok()
+        .filter(|&depth| depth > 0)
+        .ok_or_else(|| "Depth must be an integer from 1 to 255.".into())
+}
+
+fn prompt<T: Clone + std::fmt::Display>(
+    label: &str,
+    default: &T,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> io::Result<Option<T>> {
     loop {
-        sync_engines(&mut ref_eng, &mut dev_eng);
-
-        let initial_fen = input_prompt("Starting fen (default startpos): ")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "startpos".to_string());
-        let depth_str = input_prompt("Depth of search (default 1): ")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "1".to_string());
-        let depth: u8 = depth_str.parse().unwrap_or(1);
-
-        if initial_fen == "startpos" {
-            ref_eng.send(&format!("position startpos"));
-            dev_eng.send(&format!("position startpos"));
-        } else {
-            ref_eng.send(&format!("position fen {initial_fen}"));
-            dev_eng.send(&format!("position fen {initial_fen}"));
+        let mut line = String::new();
+        write!(io::stdout(), "{label} [{default}]: ")?;
+        io::stdout().flush()?;
+        if io::stdin().read_line(&mut line)? == 0 {
+            return Ok(None);
         }
-        sync_engines(&mut ref_eng, &mut dev_eng);
-        print!("\nQuerying reference moves from {}\n", initial_fen);
-        ref_eng.send(&format!("go perft {}", depth));
-        ref_eng.send("isready");
-        let mut ref_mvs = ref_eng.wait_for("readyok");
-        ref_mvs.retain(|s| uci_mv_regex.is_match(s));
-        ref_mvs.sort();
-
-        print!(
-            "Reference {} moves from {} are:\n",
-            ref_mvs.len(),
-            initial_fen
-        );
-        for line in &ref_mvs {
-            print!("{}\n", line);
+        match line.trim() {
+            "q" | "quit" | "exit" => return Ok(None),
+            "" => return Ok(Some(default.clone())),
+            input => match parse(input) {
+                Ok(value) => return Ok(Some(value)),
+                Err(e) => eprintln!("{e}"),
+            },
         }
-
-        print!("\nQuerying your engine's moves from {}\n", initial_fen);
-        dev_eng.send(&format!("divide {}", depth));
-        dev_eng.send("isready");
-        let mut dev_mvs = dev_eng.wait_for("readyok");
-        dev_mvs.retain(|s| uci_mv_regex.is_match(s));
-        dev_mvs.sort();
-
-        print!(
-            "Your engine's {} moves from {} are: \n",
-            dev_mvs.len(),
-            initial_fen
-        );
-        for line in &dev_mvs {
-            print!("{}\n", line);
-        }
-
-        // add the moves to maps for easier comparison
-        let mut ref_map = HashMap::new();
-        for line in ref_mvs {
-            let (uci, count) = line.split_once(':').expect("Invalid format");
-
-            let uci = uci.trim().to_string();
-            let count: u16 = count.trim().parse().expect("Invalid count");
-
-            ref_map.insert(uci, count);
-        }
-
-        let mut dev_map = HashMap::new();
-
-        for line in dev_mvs {
-            let (uci, count) = line.split_once(':').expect("Invalid format");
-
-            let uci = uci.trim().to_string();
-            let count: u16 = count.trim().parse().expect("Invalid count");
-
-            dev_map.insert(uci, count);
-        }
-
-        let mut had_error = false;
-        println!("\nDiagonistics for {initial_fen} to depth {depth}:");
-        for (uci, &ref_count) in &ref_map {
-            match dev_map.get(uci) {
-                Some(&dev_count) => {
-                    if ref_count > dev_count {
-                        println!(
-                            "Too few positions after: '{uci}' - your engine finds {dev_count}, should find {ref_count}"
-                        );
-                        println!("  The issue lies in a deeper position");
-                        had_error = true;
-                    } else if dev_count > ref_count {
-                        println!(
-                            "Too many positions after: '{uci}' - your engine finds {dev_count}, should find {ref_count}"
-                        );
-                        println!("  The issue lies in a deeper position");
-                        had_error = true;
-                    }
-                }
-                None => {
-                    println!("Failed to find: '{uci}'");
-                    println!("  Your engine fails to generate this move from this root position");
-                    had_error = true;
-                }
-            }
-        }
-
-        for (uci, &dev_count) in &dev_map {
-            if !ref_map.contains_key(uci) {
-                println!("Shouldn't have found: '{uci}'");
-                println!("  Your engine should not generate this move from this root position");
-                had_error = true;
-            }
-        }
-
-        if !had_error {
-            println!(
-                "\n\n ***No issues found with your engine's move generation for {initial_fen} with depth {depth}*** \n\n"
-            );
-        }
-
-        // auto debug continue
     }
 }
 
-fn sync_engines(ref_eng: &mut Engine, dev_eng: &mut Engine) {
-    ref_eng.send("isready");
-    ref_eng.wait_for("readyok");
-    print!("\nReference engine ready\n");
+fn run(args: Args) -> AppResult<bool> {
+    let timeout = Duration::from_secs(args.timeout);
+    let mut engine = Engine::start(&args.engine, args.engine_command, args.completion, timeout)?;
+    let trace_limit = if args.all {
+        usize::MAX
+    } else {
+        args.max_traces as usize
+    };
+    let options = diagnose::Options {
+        verbose: args.verbose,
+        trace_limit,
+        probe: true,
+        variations: true,
+    };
+    let mut query = |position: &Position, depth| {
+        let started = Instant::now();
+        let actual = engine.divide(position, depth)?;
+        let expected = perft::divide(
+            position.board(),
+            depth,
+            timeout.saturating_sub(started.elapsed()),
+        )?;
+        Ok((expected, actual))
+    };
+    if !args.interactive {
+        return match args.fen {
+            Some(position) => {
+                suite::deepen(position, args.depth, options, &mut io::stdout(), query)
+            }
+            None => suite::run(args.depth.unwrap_or(4), options, &mut io::stdout(), query),
+        };
+    }
 
-    dev_eng.send("isready");
-    dev_eng.wait_for("readyok");
-    print!("Development engine ready\n");
+    let default_depth = args.depth.unwrap_or(5);
+    let default_position = args.fen.unwrap_or_default();
+    let mut matched = true;
+    writeln!(
+        io::stdout(),
+        "Enter a FEN or startpos. Press Enter for the defaults, or type quit to exit."
+    )?;
+    while let Some(position) = prompt("\nPosition", &default_position, str::parse)? {
+        let Some(depth) = prompt("Depth", &default_depth, parse_depth)? else {
+            break;
+        };
+        matched &= diagnose::compare(position, depth, options, &mut io::stdout(), &mut query)?;
+    }
+    Ok(matched)
+}
+
+fn main() -> ExitCode {
+    match run(Args::parse()) {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(e) => {
+            eprintln!("mgencheck: {e}");
+            ExitCode::from(2)
+        }
+    }
 }

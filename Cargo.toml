@@ -4,4 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-regex = "1.12.4"
+clap = { version = "4", features = ["derive"] }
+cozy-chess = { version = "0.3.4", features = ["std"] }
+
+[[test]]
+name = "cli"
+# The test executable also acts as the UCI subprocess.
+harness = false

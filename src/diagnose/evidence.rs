@@ -3,32 +3,22 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 
 use cozy_chess::{
-    Board, Move, Piece, Square, get_between_rays,
+    Board, Move, Piece, get_between_rays,
     util::{display_san_move, parse_uci_move},
 };
 
-use super::rules::{castle, describe, ep_target, pieces, pinner, violation_for};
-use crate::{AppResult, divide::Divide, position::Position};
+use super::rules::{castle, describe, pieces, pinner, violation_for};
+use crate::{
+    AppResult,
+    divide::Divide,
+    position::{Position, captured_square},
+};
 
 pub(super) struct Evidence<'a> {
     pub position: &'a Position,
     pub reference: &'a Divide,
     pub engine: &'a Divide,
     pub depth: u8,
-}
-
-/// All legal moves come from the reference map. Only these may be replayed.
-fn captured_square(board: &Board, mv: Move) -> Option<Square> {
-    if board.color_on(mv.to) == Some(!board.side_to_move()) {
-        Some(mv.to)
-    } else if board.piece_on(mv.from) == Some(Piece::Pawn)
-        && mv.to.file() != mv.from.file()
-        && ep_target(board) == Some(mv.to)
-    {
-        Some(Square::new(mv.to.file(), mv.from.rank()))
-    } else {
-        None
-    }
 }
 
 fn is_checker_capture(board: &Board, mv: Move) -> bool {

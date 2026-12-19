@@ -6,6 +6,8 @@ use cozy_chess::{
     get_rook_rays,
 };
 
+use crate::position::ep_target;
+
 pub(super) fn describe(board: &Board, square: Square) -> String {
     match (board.color_on(square), board.piece_on(square)) {
         (Some(color), Some(piece)) => format!("{color:?} {}", format!("{piece:?}").to_lowercase()),
@@ -19,12 +21,6 @@ pub(super) fn pieces(board: &Board, squares: BitBoard) -> String {
         .map(|sq| format!("{} on {sq}", describe(board, sq)))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-pub(super) fn ep_target(board: &Board) -> Option<Square> {
-    board
-        .en_passant()
-        .map(|file| Square::new(file, Rank::Sixth.relative_to(board.side_to_move())))
 }
 
 /// The opponent's attack map is geometric. A pinned attacker still controls

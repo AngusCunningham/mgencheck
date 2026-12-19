@@ -3,6 +3,7 @@ mod divide;
 mod engines;
 mod perft;
 mod position;
+mod random;
 mod suite;
 
 use std::io::{self, Write};
@@ -11,21 +12,37 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use engines::{Completion, Engine, PerftCommand};
+use engines::{Completion, Config, PerftCommand};
 use position::Position;
 
-/// Test the built-in chess positions, or deepen one FEN until a mismatch.
+/// Test the suite, then random positions, or investigate one FEN.
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version = env!("MGENCHECK_VERSION"),
+    long_version = env!("MGENCHECK_LONG_VERSION")
+)]
 struct Args {
     /// Path to the UCI engine to check.
-    engine: PathBuf,
+    #[arg(required_unless_present = "generate_fen")]
+    engine: Option<PathBuf>,
+
+    /// Print one random legal FEN and exit. No engine needed.
+    #[arg(long, exclusive = true)]
+    generate_fen: bool,
+
+    /// Start with random positions, skipping the built-in suite.
+    #[arg(long, conflicts_with_all = ["fen", "interactive", "suite"])]
+    random: bool,
+
+    /// Limit random positions (default unlimited, 0 for the suite alone).
+    #[arg(long, conflicts_with_all = ["fen", "interactive"])]
+    positions: Option<usize>,
 
     /// Check only this quoted FEN or "startpos", starting at depth 1.
     #[arg(short, long)]
     fen: Option<Position>,
 
-    /// Maximum depth (suite defaults to 4, a single FEN deepens until stopped).
+    /// Maximum depth per board (4 by default, uncapped for a single FEN).
     #[arg(short, long, value_parser = parse_depth)]
     depth: Option<u8>,
 
@@ -130,9 +147,45 @@ fn prompt<T: Clone + std::fmt::Display>(
     }
 }
 
+/// A timed-out worker can still write to stdout. Only return the process
+/// to the session after a complete response, before checking the reference.
+fn comparisons(
+    config: Config<'_>,
+) -> AppResult<impl FnMut(&Position, u8) -> divide::QueryResult + '_> {
+    let mut idle = Some(config.start()?);
+    Ok(move |position: &Position, depth| {
+        let mut engine = match idle.take() {
+            Some(engine) => engine,
+            None => config.start()?,
+        };
+        let started = Instant::now();
+        let actual = engine.divide(position, depth)?;
+        idle = Some(engine);
+        let expected = perft::divide(
+            position.board(),
+            depth,
+            config.timeout.saturating_sub(started.elapsed()),
+        )?;
+        Ok((expected, actual))
+    })
+}
+
 fn run(args: Args) -> AppResult<bool> {
-    let timeout = Duration::from_secs(args.timeout);
-    let mut engine = Engine::start(&args.engine, args.engine_command, args.completion, timeout)?;
+    if args.generate_fen {
+        writeln!(io::stdout(), "{}", random::random_position()?)?;
+        return Ok(true);
+    }
+    if args.random && args.positions == Some(0) {
+        return Err("--random requires at least one position".into());
+    }
+    let path = args.engine.as_deref().ok_or("An engine is required")?;
+    let config = Config {
+        path,
+        command: args.engine_command,
+        completion: args.completion,
+        timeout: Duration::from_secs(args.timeout),
+    };
+    let mut query = comparisons(config)?;
     let trace_limit = if args.all {
         usize::MAX
     } else {
@@ -143,23 +196,23 @@ fn run(args: Args) -> AppResult<bool> {
         trace_limit,
         probe: true,
         variations: true,
-    };
-    let mut query = |position: &Position, depth| {
-        let started = Instant::now();
-        let actual = engine.divide(position, depth)?;
-        let expected = perft::divide(
-            position.board(),
-            depth,
-            timeout.saturating_sub(started.elapsed()),
-        )?;
-        Ok((expected, actual))
+        state_checks: Some(config),
     };
     if !args.interactive {
         return match args.fen {
             Some(position) => {
                 suite::deepen(position, args.depth, options, &mut io::stdout(), query)
             }
-            None => suite::run(args.depth.unwrap_or(4), options, &mut io::stdout(), query),
+            None => suite::run(
+                suite::Plan {
+                    include_suite: !args.random,
+                    random_positions: args.positions,
+                    max_depth: args.depth.unwrap_or(4),
+                },
+                options,
+                &mut io::stdout(),
+                query,
+            ),
         };
     }
 

@@ -83,9 +83,77 @@ fn suite_divide(position: &str, depth: u8, swap_king_moves: bool) {
     println!("Nodes searched: {total}");
 }
 
+// Each state fixture reports 19 replies to e2e4 in the parent divide.
+// Vary how the same child behaves after a reload, a move or no reset.
+fn state_fixture(mode: &str) {
+    let mut child = false;
+    let mut replay = false;
+    let mut searches = 0;
+    for line in io::stdin().lines() {
+        let line = line.unwrap();
+        match line.as_str() {
+            "uci" => println!("uciok"),
+            "isready" => println!("readyok"),
+            "quit" => return,
+            s if s.starts_with("position ") => {
+                replay = s.ends_with(" moves e2e4");
+                child = s.starts_with("position fen ") || replay && mode != "state-ignored";
+                if replay && mode == "state-unsupported" {
+                    println!("info string Error: moves unsupported");
+                }
+            }
+            "divide 2" => {
+                if mode == "state-depth" && child {
+                    println!("Nodes searched: 0");
+                    continue;
+                }
+                assert!(!child);
+                for mv in WHITE.split_whitespace() {
+                    if mode == "state-depth" && mv == "e2e4" {
+                        continue;
+                    }
+                    println!("{mv}: {}", if mv == "e2e4" { 19 } else { 20 });
+                }
+                println!(
+                    "Nodes searched: {}",
+                    if mode == "state-depth" { 380 } else { 399 }
+                );
+                searches += 1;
+                child = mode == "state-leak" || mode == "state-noise" && searches == 1;
+            }
+            "divide 1" => {
+                if replay && mode == "state-timeout" {
+                    continue;
+                }
+                let omit = child
+                    && match mode {
+                        "state-generation" => true,
+                        "state-fen" => !replay,
+                        "state-make" => replay,
+                        _ => false,
+                    };
+                let moves = if child { BLACK } else { WHITE };
+                for mv in moves.split_whitespace() {
+                    if mode == "state-swap" && replay && mv == "g8f6" {
+                        println!("g8g6: 1");
+                    } else if !omit || mv != "g8f6" {
+                        println!("{mv}: 1");
+                    }
+                }
+                println!("Nodes searched: {}", if omit { 19 } else { 20 });
+            }
+            _ => panic!("unexpected command {line}"),
+        }
+    }
+}
+
 fn fixture(mode: &str) {
+    if mode.starts_with("state-") {
+        return state_fixture(mode);
+    }
     let mut position = String::new();
     let mut pending = false;
+    let mut stalled = false;
     for line in io::stdin().lines() {
         let line = line.unwrap();
         match line.as_str() {
@@ -106,14 +174,32 @@ fn fixture(mode: &str) {
                 }
             }
             "quit" => return,
+            s if s.starts_with("position ") && s.contains(" moves ") => {
+                println!("info string Error: moves unsupported");
+            }
             s if s.starts_with("position ") => {
                 position = line;
+                if stalled {
+                    println!("Error: timed-out process was reused");
+                }
                 if mode == "bad-position" {
                     println!("info string Error: cannot load FEN");
                 }
                 if mode == "stray-row" {
                     println!("info string g1f3: 1");
                 }
+            }
+            "divide 2"
+                if mode == "suite-recover"
+                    && position
+                        .split_whitespace()
+                        .last()
+                        .unwrap()
+                        .parse::<u16>()
+                        .unwrap()
+                        <= 9 =>
+            {
+                stalled = true;
             }
             s if mode.starts_with("suite-") && s.starts_with("divide ") => {
                 suite_divide(&position, s[7..].parse().unwrap(), mode == "suite-swap");
@@ -213,10 +299,169 @@ fn exact(mode: &str, args: &[&str], code: i32, expected: &str) -> String {
     check(mode, &flags, "\n\nquit\n", code, expected)
 }
 
+fn check_version() {
+    let version = |flag: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_mgencheck"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        let line = String::from_utf8(output.stdout).unwrap();
+        line.trim_end()
+            .strip_prefix("mgencheck ")
+            .unwrap()
+            .to_owned()
+    };
+    let short = version("-V");
+    let full = version("--version");
+    let fallback = concat!(env!("CARGO_PKG_VERSION"), " (Git revision unavailable)");
+    if full == fallback {
+        assert_eq!(short, fallback);
+    } else {
+        let hash = full.strip_suffix("-dirty").unwrap_or(&full);
+        assert!(matches!(hash.len(), 40 | 64) && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(short, format!("{}{}", &hash[..12], &full[hash.len()..]));
+    }
+    println!("CLI version passed");
+}
+
 fn main() {
     if let Ok(mode) = env::var("MGENCHECK_TEST_MODE") {
         return fixture(&mode);
     }
+    check_version();
+    for (mode, finding) in [
+        ("state-leak", "possible make/unmake leak"),
+        ("state-noise", "inconsistent post-search results"),
+        ("state-depth", "depth-dependent move list"),
+        ("state-swap", "setup-dependent divide"),
+        ("state-generation", "repeatable depth-1 move-list error"),
+        ("state-ignored", "possible ignored UCI moves"),
+        ("state-make", "Check UCI move parsing and incremental make"),
+        ("state-fen", "Prioritise FEN parsing"),
+        ("state-count", "parent traversal differs"),
+        ("state-unsupported", "UCI move replay unavailable"),
+        ("state-timeout", "Optional state checks incomplete"),
+    ] {
+        let report = check(
+            mode,
+            &["--fen", "startpos", "--depth", "2", "--timeout", "1"],
+            "",
+            1,
+            finding,
+        );
+        assert!(report.contains("diagnostic positions 1"), "{report}");
+        assert_eq!(
+            report.contains("possible make/unmake leak"),
+            mode == "state-leak",
+            "{report}"
+        );
+        if mode == "state-depth" {
+            assert!(report.contains("Depth 1 probe: e2e4 is present"));
+            continue;
+        }
+        assert!(report.contains("en passant - -> e3"));
+        if mode == "state-make" {
+            assert!(report.contains("parent count agrees with move replay alone"));
+        }
+        if mode == "state-swap" {
+            assert!(
+                report.contains("Child FEN 20 nodes, move replay 20 nodes, reference 20 nodes")
+            );
+            assert!(report.contains("g8f6 1 -> absent"));
+        }
+        if mode == "state-leak" {
+            assert!(report.contains("changed rows exactly match the legal replies"));
+        }
+        if mode == "state-ignored" {
+            assert!(!report.contains("setup-dependent divide"));
+        }
+        if mode == "state-timeout" {
+            assert!(report.contains("timed out"));
+        }
+    }
+    let generated = Command::new(env!("CARGO_BIN_EXE_mgencheck"))
+        .arg("--generate-fen")
+        .output()
+        .unwrap();
+    assert!(generated.status.success());
+    assert!(generated.stderr.is_empty());
+    let fen = String::from_utf8(generated.stdout).unwrap();
+    assert_eq!(fen.lines().count(), 1);
+    let board = fen.trim().parse::<Board>().unwrap();
+    assert_eq!(board.status(), cozy_chess::GameStatus::Ongoing);
+    println!("CLI generate-fen passed");
+    let random = check(
+        "suite-pass",
+        &["--random", "--positions", "3", "--depth", "2"],
+        "",
+        0,
+        "All 6 comparisons matched",
+    );
+    assert!(!random.contains("CPW"));
+    assert!(!random.contains("Depth 3"));
+    for name in [
+        "Random 1 / Opening",
+        "Random 2 / Middlegame",
+        "Random 3 / Endgame",
+    ] {
+        assert!(random.contains(&format!("Depth 2 | {name} ... matched")));
+    }
+    let resumed = check(
+        "suite-recover",
+        &[
+            "--random",
+            "--positions",
+            "2",
+            "--depth",
+            "2",
+            "--timeout",
+            "1",
+        ],
+        "",
+        2,
+        "Random positions cut short by timeout: 1",
+    );
+    assert!(resumed.contains("Depth 2 | Random 2 / Middlegame ... matched"));
+    assert!(!resumed.contains("All 4 comparisons matched"));
+    let failures = check(
+        "five",
+        &["--random", "--max-traces", "2"],
+        "",
+        1,
+        "Run limit reached (2 diagnostic positions)",
+    );
+    assert_eq!(failures.matches("Repeat after reload").count(), 2);
+    assert!(!failures.contains("Random 3"));
+    check(
+        "no-positions",
+        &["--random", "--positions", "0"],
+        "",
+        2,
+        "at least one position",
+    );
+    check(
+        "random-fen",
+        &["--random", "--fen", "startpos"],
+        "",
+        2,
+        "cannot be used with",
+    );
+    check(
+        "random-interactive",
+        &["--random", "-i"],
+        "",
+        2,
+        "cannot be used with",
+    );
+    check(
+        "generate-engine",
+        &["--generate-fen"],
+        "",
+        2,
+        "cannot be used with",
+    );
     exact("fallback", &["-d", "2"], 0, "All move counts match");
     exact("wrapped-fallback", &["-d", "2"], 0, "All move counts match");
     check(
@@ -269,15 +514,25 @@ fn main() {
     assert!(!five.contains("CPW 5 / promotion tactics"));
     let passed = check(
         "suite-pass",
-        &["--suite", "-d", "2", "--completion", "marker"],
+        &[
+            "--suite",
+            "-d",
+            "2",
+            "--completion",
+            "marker",
+            "--positions",
+            "1",
+        ],
         "",
         0,
         "All 36 suite comparisons matched",
     );
     assert!(passed.contains("Depth 2 | CPW 2 / Kiwipete ... matched (48 moves, 2039 nodes)"));
+    assert!(passed.contains("All 38 comparisons matched"));
+    assert!(passed.contains("Depth 2 | Random 1 / Opening ... matched"));
     let swap = check(
         "suite-swap",
-        &["-d", "2"],
+        &["-d", "2", "--positions", "0"],
         "",
         1,
         "CPW 3 / rook endgame ... mismatch",

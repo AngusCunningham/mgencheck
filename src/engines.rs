@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use clap::ValueEnum;
 
-use crate::divide::{Divide, DivideOutput, is_move_row, payload};
+use crate::divide::{Divide, DivideOutput, QueryError, is_move_row, payload};
 use crate::position::Position;
 
 // Limit both an unterminated line in the reader and a flood of lines per response.
@@ -97,13 +97,13 @@ impl Response<'_> {
         &mut self,
         waiting_for: &str,
         window: Option<Duration>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, QueryError> {
         let engine = self.engine;
         let timeout = || {
-            format!(
+            QueryError::Timeout(format!(
                 "{} timed out after {:?} waiting for {waiting_for}",
                 engine.name, engine.timeout
-            )
+            ))
         };
         let remaining = engine.timeout.saturating_sub(self.started.elapsed());
         if remaining.is_zero() {
@@ -115,7 +115,7 @@ impl Response<'_> {
             Err(RecvTimeoutError::Timeout) if wait < remaining => return Ok(None),
             Err(RecvTimeoutError::Timeout) => return Err(timeout()),
             Err(RecvTimeoutError::Disconnected) => {
-                return Err(format!("{} disconnected before {waiting_for}", engine.name));
+                return Err(format!("{} disconnected before {waiting_for}", engine.name).into());
             }
         };
         self.lines += 1;
@@ -124,7 +124,8 @@ impl Response<'_> {
             return Err(format!(
                 "{} produced excessive output before {waiting_for}",
                 engine.name
-            ));
+            )
+            .into());
         }
         Ok(Some(line))
     }
@@ -140,7 +141,27 @@ pub enum PerftCommand {
     Perft,
 }
 
+#[derive(Clone, Copy)]
+pub struct Config<'a> {
+    pub path: &'a Path,
+    pub command: PerftCommand,
+    pub completion: Completion,
+    pub timeout: Duration,
+}
+
+impl Config<'_> {
+    pub fn start(self) -> Result<Engine, String> {
+        Engine::spawn(self, None)
+    }
+
+    /// An optional diagnostic has one shared deadline, including startup.
+    pub fn isolated(self) -> Result<Engine, String> {
+        Engine::spawn(self, Some(Instant::now()))
+    }
+}
+
 pub struct Engine {
+    diagnostic_start: Option<Instant>,
     name: String,
     child: Child,
     stdin: ChildStdin,
@@ -151,12 +172,13 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn start(
-        path: &Path,
-        command: PerftCommand,
-        completion: Completion,
-        timeout: Duration,
-    ) -> Result<Self, String> {
+    fn spawn(config: Config<'_>, diagnostic_start: Option<Instant>) -> Result<Self, String> {
+        let Config {
+            path,
+            command,
+            completion,
+            timeout,
+        } = config;
         let name = format!("engine '{}'", path.display());
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
@@ -178,6 +200,7 @@ impl Engine {
         });
 
         let mut engine = Self {
+            diagnostic_start,
             name,
             child,
             stdin,
@@ -187,8 +210,10 @@ impl Engine {
             completion,
         };
         engine.send("uci")?;
-        engine.until("uciok", Instant::now())?;
-        engine.ready(Instant::now())?;
+        engine
+            .until("uciok", Instant::now())
+            .map_err(|e| e.to_string())?;
+        engine.ready(Instant::now()).map_err(|e| e.to_string())?;
         Ok(engine)
     }
 
@@ -201,13 +226,13 @@ impl Engine {
     fn response(&self, started: Instant) -> Response<'_> {
         Response {
             engine: self,
-            started,
+            started: self.diagnostic_start.unwrap_or(started),
             lines: 0,
             bytes: 0,
         }
     }
 
-    fn until(&self, marker: &str, started: Instant) -> Result<(), String> {
+    fn until(&self, marker: &str, started: Instant) -> Result<(), QueryError> {
         let mut response = self.response(started);
         while let Some(line) = response.next(marker, None)? {
             let line = line.trim();
@@ -215,24 +240,28 @@ impl Engine {
                 break;
             }
             if engine_error(line).is_some() {
-                return Err(format!("{} before {marker}: {line}", self.name));
+                return Err(format!("{} before {marker}: {line}", self.name).into());
             }
             if marker == "readyok" && is_move_row(line) {
                 return Err(format!(
                     "{} printed a move outside the divide: '{line}'. Check output timing or use --completion marker.",
                     self.name
-                ));
+                ).into());
             }
         }
         Ok(())
     }
 
-    fn ready(&mut self, started: Instant) -> Result<(), String> {
+    fn ready(&mut self, started: Instant) -> Result<(), QueryError> {
         self.send("isready")?;
         self.until("readyok", started)
     }
 
-    fn read_divide(&self, started: Instant, position: &Position) -> Result<Option<Divide>, String> {
+    fn read_divide(
+        &self,
+        started: Instant,
+        position: &Position,
+    ) -> Result<Option<Divide>, QueryError> {
         let mut response = self.response(started);
         let mut output = DivideOutput::default();
         let mut acknowledged = false;
@@ -270,7 +299,7 @@ impl Engine {
                 {
                     rejected = true;
                 } else {
-                    return Err(line.to_owned());
+                    return Err(line.into());
                 }
             } else {
                 if output.push(line, position.board())? && acknowledged {
@@ -290,15 +319,44 @@ impl Engine {
         {
             return Ok(None);
         }
-        output.finish().map(Some)
+        Ok(Some(output.finish()?))
     }
 
-    pub fn divide(&mut self, position: &Position, depth: u8) -> Result<Divide, String> {
-        // Loading the position, command fallback and all output share one deadline.
+    pub fn divide(&mut self, position: &Position, depth: u8) -> Result<Divide, QueryError> {
+        self.request(position, depth, Some(&position.command()))
+    }
+
+    /// Deliberately omit "position" so resetting the board cannot mask a change.
+    pub fn current(&mut self, expected: &Position, depth: u8) -> Result<Divide, QueryError> {
+        self.request(expected, depth, None)
+    }
+
+    pub fn replay(
+        &mut self,
+        parent: &Position,
+        mv: &str,
+        child: &Position,
+        depth: u8,
+    ) -> Result<Divide, QueryError> {
+        self.request(
+            child,
+            depth,
+            Some(&format!("{} moves {mv}", parent.command())),
+        )
+    }
+
+    fn request(
+        &mut self,
+        position: &Position,
+        depth: u8,
+        load: Option<&str>,
+    ) -> Result<Divide, QueryError> {
         let started = Instant::now();
-        self.send(&position.command())?;
-        self.ready(started)
-            .map_err(|e| format!("Engine rejected the position or failed to synchronise: {e}"))?;
+        if let Some(command) = load {
+            self.send(command)?;
+            self.ready(started)
+                .map_err(|e| e.context("Engine rejected the position or failed to synchronise"))?;
+        }
         loop {
             let cmd = match self.command {
                 PerftCommand::Auto | PerftCommand::Divide => format!("divide {depth}"),
@@ -308,7 +366,7 @@ impl Engine {
             self.send("isready")?;
             let result = self
                 .read_divide(started, position)
-                .map_err(|e| format!("{} after '{cmd}': {e}", self.name))?;
+                .map_err(|e| e.context(format_args!("{} after '{cmd}'", self.name)))?;
             if let Some(divide) = result {
                 if matches!(self.command, PerftCommand::Auto) {
                     self.command = PerftCommand::Divide;
@@ -319,7 +377,8 @@ impl Engine {
                 return Err(format!(
                     "{} returned no divide rows or explicit zero total for '{cmd}'",
                     self.name
-                ));
+                )
+                .into());
             }
             self.command = PerftCommand::Perft;
         }

@@ -2,13 +2,197 @@ use super::*;
 use crate::perft;
 use std::time::Duration;
 
-fn options() -> Options {
+fn run(
+    max_depth: u8,
+    options: Options<'_>,
+    out: &mut impl Write,
+    query: impl FnMut(&Position, u8) -> QueryResult,
+) -> AppResult<bool> {
+    super::run(
+        Plan {
+            include_suite: true,
+            random_positions: Some(0),
+            max_depth,
+        },
+        options,
+        out,
+        query,
+    )
+}
+
+fn options() -> Options<'static> {
     Options {
+        state_checks: None,
         verbose: false,
         trace_limit: 1,
         probe: true,
         variations: true,
     }
+}
+
+#[test]
+fn suite_and_random_positions_share_one_budget_and_recap() {
+    let mut out = Vec::new();
+    let mut calls = 0;
+    let matched = super::run(
+        Plan {
+            include_suite: true,
+            random_positions: None,
+            max_depth: 1,
+        },
+        Options {
+            trace_limit: 2,
+            ..options()
+        },
+        &mut out,
+        |pos, depth| {
+            calls += 1;
+            let rows = reference(pos, depth);
+            let mut engine = rows.clone();
+            // The first fixed and first generated boards fail, then match
+            // on repeat. No variation calls are needed for unstable output.
+            if calls == 1 || calls == CASES.len() + 2 {
+                engine.pop_first();
+            }
+            assert!(calls <= CASES.len() + 3);
+            Ok((rows, engine))
+        },
+    )
+    .unwrap();
+    assert!(!matched);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("1. CPW 1 / starting position at depth 1"));
+    assert!(text.contains("2. Random 1 / Opening at depth 1"));
+    assert!(!text.contains("Random 2"));
+}
+
+#[test]
+fn random_probe_timeout_retains_the_mismatch_and_continues() {
+    let mut out = Vec::new();
+    let mut calls = 0;
+    let matched = super::run(
+        Plan {
+            include_suite: false,
+            random_positions: Some(2),
+            max_depth: 1,
+        },
+        Options {
+            trace_limit: 5,
+            ..options()
+        },
+        &mut out,
+        |pos, depth| {
+            calls += 1;
+            let rows = reference(pos, depth);
+            let mut engine = rows.clone();
+            match calls {
+                1 => {
+                    engine.pop_first();
+                }
+                2 => return Err(QueryError::Timeout("test deadline".into())),
+                3 => {}
+                _ => panic!("unexpected probe"),
+            }
+            Ok((rows, engine))
+        },
+    )
+    .unwrap();
+    assert!(!matched);
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("Random 2 / Middlegame ... matched"));
+    assert!(text.contains("1. Random 1 / Opening at depth 1 | mismatch, investigation timed out"));
+    assert!(text.contains("Random positions cut short by timeout: 1"));
+}
+
+#[test]
+fn timeout_during_last_diagnosis_still_announces_the_limit() {
+    let mut out = Vec::new();
+    let mut calls = 0;
+    let result = super::run(
+        Plan {
+            include_suite: false,
+            random_positions: Some(3),
+            max_depth: 1,
+        },
+        options(),
+        &mut out,
+        |pos, depth| {
+            calls += 1;
+            match calls {
+                1 => Ok((reference(pos, depth), Divide::new())),
+                2 => Err(QueryError::Timeout("repeat deadline".into())),
+                _ => panic!("continued after the report limit"),
+            }
+        },
+    );
+    assert!(!result.unwrap());
+    let text = String::from_utf8(out).unwrap();
+    assert_eq!(
+        text.matches("Run limit reached (1 diagnostic position")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(text.contains("mismatch, investigation timed out"));
+    assert!(!text.contains("Random 2"));
+}
+
+#[test]
+fn fatal_probe_error_keeps_previous_timeout_and_observed_mismatch() {
+    let mut out = Vec::new();
+    let mut calls = 0;
+    let result = super::run(
+        Plan {
+            include_suite: false,
+            random_positions: Some(3),
+            max_depth: 1,
+        },
+        options(),
+        &mut out,
+        |pos, depth| {
+            calls += 1;
+            match calls {
+                1 => Err(QueryError::Timeout("initial deadline".into())),
+                2 => Ok((reference(pos, depth), Divide::new())),
+                3 => Err("malformed response".into()),
+                _ => panic!("continued after a fatal error"),
+            }
+        },
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("malformed response")
+    );
+    let text = String::from_utf8(out).unwrap();
+    assert!(
+        text.contains("Random positions cut short by timeout: 1"),
+        "{text}"
+    );
+    assert!(text.contains("Random 2 / Middlegame at depth 1 | mismatch, investigation incomplete"));
+    assert!(!text.contains("Run limit reached"));
+}
+
+#[test]
+fn random_mode_does_not_skip_protocol_failures_that_mention_timeouts() {
+    let mut calls = 0;
+    let error = super::run(
+        Plan {
+            include_suite: false,
+            random_positions: Some(2),
+            max_depth: 1,
+        },
+        options(),
+        &mut Vec::new(),
+        |_, _| {
+            calls += 1;
+            Err("engine error: move generator timed out".into())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(calls, 1);
+    assert!(error.to_string().contains("move generator timed out"));
 }
 
 fn reference(position: &Position, depth: u8) -> Divide {

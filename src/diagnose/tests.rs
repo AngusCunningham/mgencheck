@@ -1,7 +1,8 @@
 use super::*;
 
-fn options(trace_limit: usize) -> Options {
+fn options(trace_limit: usize) -> Options<'static> {
     Options {
+        state_checks: None,
         verbose: false,
         trace_limit,
         probe: false,
@@ -11,6 +12,84 @@ fn options(trace_limit: usize) -> Options {
 
 fn rows(moves: &[(&str, u64)]) -> Divide {
     moves.iter().map(|&(s, n)| (s.to_string(), n)).collect()
+}
+
+#[test]
+fn whole_divide_signatures_require_an_exact_match() {
+    let position = Position::default();
+    let reference = rows(&[("a2a3", 13), ("b2b4", 17), ("g1f3", 22)]);
+    let pattern = |engine: Divide| {
+        let mut out = Vec::new();
+        patterns::report(
+            &Evidence {
+                position: &position,
+                depth: 3,
+                reference: &reference,
+                engine: &engine,
+            },
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    for (keys, message) in [
+        (["a7a6", "b7b5", "g8f6"], "mirroring ranks"),
+        (["h2h3", "g2g4", "b1c3"], "mirroring files"),
+        (["h7h6", "g7g5", "b8c6"], "rotating the board"),
+        (["a3a2", "b4b2", "f3g1"], "swapping source"),
+    ] {
+        let [a, b, c] = keys;
+        assert!(pattern(rows(&[(a, 13), (b, 17), (c, 22)])).contains(message));
+        assert!(pattern(rows(&[(a, 13), (b, 17), (c, 23)])).is_empty());
+    }
+    for (counts, message) in [
+        ([17, 13, 22], "move/count indexing"),
+        ([14, 18, 23], "differs by +1"),
+        ([12, 16, 21], "differs by -1"),
+        ([0, 0, 0], "zero nodes"),
+        ([1, 1, 1], "depth-1 divide"),
+    ] {
+        let [a, b, c] = counts;
+        assert!(pattern(rows(&[("a2a3", a), ("b2b4", b), ("g1f3", c)])).contains(message));
+    }
+    assert!(pattern(reference.clone()).is_empty());
+    assert!(pattern(rows(&[("a2a3", 14), ("b2b4", 16), ("g1f3", 22)])).is_empty());
+}
+
+#[test]
+fn make_and_undo_checklist_uses_the_actual_changed_squares_and_rights() {
+    for (fen, mv, clues) in [
+        (
+            "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 4 12",
+            "e1g1",
+            ["rook h1 to f1", "castling KQkq -> kq", "king square to g1"],
+        ),
+        (
+            "7k/8/8/3pP3/8/8/8/7K w - d6 0 2",
+            "e5d6",
+            [
+                "remove Black pawn on d5",
+                "en passant d6 -> -",
+                "turn w -> b",
+            ],
+        ),
+        (
+            "r3k3/1P6/8/8/8/8/8/7K w q - 0 9",
+            "b7a8n",
+            [
+                "remove Black rook on a8",
+                "replace the pawn with a Knight",
+                "castling q -> -",
+            ],
+        ),
+    ] {
+        let parent: Position = fen.parse().unwrap();
+        let child = parent.after(mv).unwrap();
+        let detail = state::transition(&parent, mv.parse().unwrap(), &child);
+        for clue in clues {
+            assert!(detail.contains(clue), "{detail}");
+        }
+    }
 }
 
 fn report(depth: u8, queries: Vec<(Divide, Divide)>) -> (bool, String) {

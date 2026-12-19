@@ -2,9 +2,30 @@ use std::fmt;
 use std::str::FromStr;
 
 use cozy_chess::{
-    Board, Color, File, get_king_moves,
+    Board, Color, File, Move, Piece, Rank, Square, get_king_moves,
     util::{display_uci_move, parse_uci_move},
 };
+
+pub(crate) fn ep_target(board: &Board) -> Option<Square> {
+    board
+        .en_passant()
+        .map(|file| Square::new(file, Rank::Sixth.relative_to(board.side_to_move())))
+}
+
+/// For legal moves only. En passant removes a pawn off the destination
+/// square, and cozy-chess encodes castling as a move onto a friendly rook.
+pub(crate) fn captured_square(board: &Board, mv: Move) -> Option<Square> {
+    if board.color_on(mv.to) == Some(!board.side_to_move()) {
+        Some(mv.to)
+    } else if board.piece_on(mv.from) == Some(Piece::Pawn)
+        && mv.to.file() != mv.from.file()
+        && ep_target(board) == Some(mv.to)
+    {
+        Some(Square::new(mv.to.file(), mv.from.rank()))
+    } else {
+        None
+    }
+}
 
 /// cozy-chess caps the halfmove clock at 100 and fullmove number at 65535.
 /// Preserve the FEN counters separately so replay never silently changes them.
@@ -17,10 +38,16 @@ pub struct Position {
 
 impl Default for Position {
     fn default() -> Self {
+        Board::default().into()
+    }
+}
+
+impl From<Board> for Position {
+    fn from(board: Board) -> Self {
         Self {
-            board: Board::default(),
-            halfmove: 0,
-            fullmove: 1,
+            halfmove: board.halfmove_clock().into(),
+            fullmove: board.fullmove_number().into(),
+            board,
         }
     }
 }

@@ -1,6 +1,8 @@
 mod evidence;
+mod patterns;
 mod probe;
 mod rules;
+mod state;
 mod summary;
 mod variations;
 
@@ -15,21 +17,22 @@ pub(crate) use probe::report_depth_match;
 use summary::Summary;
 
 #[derive(Clone, Copy)]
-pub struct Options {
+pub struct Options<'a> {
     pub verbose: bool,
     pub trace_limit: usize,
     pub probe: bool,
     pub variations: bool,
+    pub state_checks: Option<crate::engines::Config<'a>>,
 }
 
 /// Keep the first measurement even if the engine changes its answer later.
-pub struct Root {
+pub struct Root<'a> {
     pub position: Position,
     pub depth: u8,
     pub rows: (Divide, Divide),
     /// Progressive runs have already compared every shallower depth.
     pub progressive: bool,
-    pub setup: Option<(&'static str, &'static str)>,
+    pub setup: Option<(&'a str, &'a str)>,
 }
 
 struct Branch<'a> {
@@ -72,7 +75,7 @@ impl Differences<'_> {
                 )?;
             } else if !path.is_empty() {
                 let (_, shallow) = query(position, 1)
-                    .map_err(|e| format!("Depth 1 probe of {position} failed: {e}"))?;
+                    .map_err(|e| e.context(format_args!("Depth 1 probe of {position} failed")))?;
                 probe::listing(out, evidence, &shallow)?;
             }
         }
@@ -173,6 +176,7 @@ fn compare_rows<'a>(
                 deficit.min(excess)
             )?;
         }
+        patterns::report(evidence, out)?;
     }
     Ok(differences)
 }
@@ -188,7 +192,15 @@ struct Trace {
     position: Position,
     depth: u8,
     path: Vec<String>,
-    parent_counts: Option<(u64, u64)>,
+    parent: Option<Parent>,
+    earlier_findings: Vec<String>,
+}
+
+struct Parent {
+    position: Position,
+    mv: String,
+    expected: u64,
+    actual: u64,
 }
 
 impl Trace {
@@ -199,7 +211,13 @@ impl Trace {
             position: self.position.after(branch.uci)?,
             depth: self.depth - 1,
             path,
-            parent_counts: Some((branch.expected, branch.actual)),
+            parent: Some(Parent {
+                position: self.position.clone(),
+                mv: branch.uci.to_owned(),
+                expected: branch.expected,
+                actual: branch.actual,
+            }),
+            earlier_findings: self.earlier_findings.clone(),
         })
     }
 
@@ -211,7 +229,8 @@ impl Trace {
         summary: &mut Summary,
         out: &mut impl Write,
     ) -> AppResult<bool> {
-        if let Some((parent_ref, parent_dev)) = self.parent_counts {
+        if let Some(parent) = &self.parent {
+            let (parent_ref, parent_dev) = (parent.expected, parent.actual);
             if expected != u128::from(parent_ref) {
                 return Err(format!(
                     "Inconsistent reference count after {}: expected {parent_ref} nodes, \
@@ -244,13 +263,13 @@ impl Trace {
 pub fn compare(
     position: Position,
     depth: u8,
-    options: Options,
+    options: Options<'_>,
     out: &mut impl Write,
     mut query: impl FnMut(&Position, u8) -> QueryResult,
 ) -> AppResult<bool> {
     writeln!(out, "Perft depth {depth} from {position}")?;
     let rows = query(&position, depth)
-        .map_err(|e| format!("{e}\nWhile checking {position} at depth {depth}"))?;
+        .map_err(|e| e.context(format_args!("While checking {position} at depth {depth}")))?;
     trace(
         Root {
             position,
@@ -270,8 +289,8 @@ pub fn compare(
 /// of how many missing or unexpected moves it contains. Publish each finding
 /// immediately so later timeouts cannot lose completed diagnoses.
 pub fn trace(
-    start: Root,
-    options: Options,
+    start: Root<'_>,
+    options: Options<'_>,
     out: &mut impl Write,
     mut query: impl FnMut(&Position, u8) -> QueryResult,
     mut record: impl FnMut(String),
@@ -281,6 +300,7 @@ pub fn trace(
         trace_limit,
         probe,
         variations,
+        state_checks,
     } = options;
     let Root {
         position,
@@ -297,7 +317,8 @@ pub fn trace(
         position: position.clone(),
         depth,
         path: Vec::new(),
-        parent_counts: None,
+        parent: None,
+        earlier_findings: Vec::new(),
     }];
     let mut reported = 0;
     let mut covered = (progressive && trace_limit > 1 && trace_limit != usize::MAX)
@@ -305,7 +326,7 @@ pub fn trace(
     let mut summary = Summary::default();
     let initial = position;
 
-    while let Some(trace) = pending.pop() {
+    while let Some(mut trace) = pending.pop() {
         let position = &trace.position;
         let depth = trace.depth;
         let root = trace.path.is_empty();
@@ -318,8 +339,9 @@ pub fn trace(
         }
         let (reference, engine) = match first.take() {
             Some(rows) => rows,
-            None => query(position, depth)
-                .map_err(|e| format!("{e}\nWhile checking {position} at depth {depth}"))?,
+            None => query(position, depth).map_err(|e| {
+                e.context(format_args!("While checking {position} at depth {depth}"))
+            })?,
         };
         let expected = total(&reference);
         let actual = total(&engine);
@@ -371,6 +393,19 @@ pub fn trace(
         }
 
         let report_here = matched || !differences.direct.is_empty() || depth == 1;
+        if (reload_changed || root && depth > 2)
+            && !report_here
+            && let Some(config) = state_checks
+        {
+            // A deep search can damage the root even when the last pair
+            // of plies reproduces cleanly. Retain evidence along this path.
+            let extra = state::inspect(config, out, &trace, &evidence, None, false)?;
+            if !extra.is_empty() {
+                trace
+                    .earlier_findings
+                    .push(format!("at depth {depth}: {extra}"));
+            }
+        }
         let already_checked = report_here
             && !reload_changed
             && covered
@@ -384,7 +419,7 @@ pub fn trace(
         } else if report_here {
             let stable =
                 differences.explain_and_repeat(out, &evidence, &trace.path, probe, &mut query)?;
-            let finding = if !stable {
+            let mut finding = if !stable {
                 writeln!(
                     out,
                     "Skipping nearby lines because the original divide changed on repeat."
@@ -405,6 +440,17 @@ pub fn trace(
             } else {
                 "divide differs".into()
             };
+            if let Some(config) = state_checks {
+                let extra = state::inspect(config, out, &trace, &evidence, setup, stable)?;
+                if !extra.is_empty() {
+                    finding.push_str(" | ");
+                    finding.push_str(&extra);
+                }
+            }
+            for earlier in &trace.earlier_findings {
+                finding.push_str(" | ");
+                finding.push_str(earlier);
+            }
             let reload = if reload_changed && !matched {
                 " (parent count also changed on reload)"
             } else {

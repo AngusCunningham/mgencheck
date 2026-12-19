@@ -4,7 +4,47 @@ use cozy_chess::{Board, Move, Piece, Rank};
 
 pub type Divide = BTreeMap<String, u64>;
 /// Successful queries return the reference first, then the tested engine.
-pub type QueryResult = Result<(Divide, Divide), String>;
+pub type QueryResult = Result<(Divide, Divide), QueryError>;
+
+/// Only a deadline may be skipped during random testing. A malformed
+/// response or failed reference check always stops the run.
+#[derive(Debug)]
+pub enum QueryError {
+    Timeout(String),
+    Failure(String),
+}
+
+impl QueryError {
+    pub fn context(self, context: impl std::fmt::Display) -> Self {
+        let message = format!("{context}: {self}");
+        match self {
+            Self::Timeout(_) => Self::Timeout(message),
+            Self::Failure(_) => Self::Failure(message),
+        }
+    }
+}
+
+impl std::fmt::Display for QueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Timeout(message) | Self::Failure(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for QueryError {}
+
+impl From<String> for QueryError {
+    fn from(message: String) -> Self {
+        Self::Failure(message)
+    }
+}
+
+impl From<&str> for QueryError {
+    fn from(message: &str) -> Self {
+        Self::Failure(message.into())
+    }
+}
 
 pub fn total(divide: &Divide) -> u128 {
     divide.values().map(|&n| u128::from(n)).sum()

@@ -2,10 +2,28 @@
 name = "mgencheck"
 version = "0.1.0"
 edition = "2024"
+description = "Test a UCI chess engine's move generation with perft divides and trace discrepancies to reproducible positions"
+license = "MIT"
+repository = "https://github.com/AngusCunningham/mgencheck"
+readme = "README.md"
+keywords = ["chess", "uci", "perft", "move-generation", "testing"]
+categories = ["command-line-utilities", "development-tools::testing"]
+include = [
+    "build.rs",
+    "src/**",
+    "tests/**",
+    "docs/**",
+    "Cargo.lock",
+    "README.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 cozy-chess = { version = "0.3.4", features = ["std"] }
+fastrand = "2"
 
 [[test]]
 name = "cli"

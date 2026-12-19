@@ -56,8 +56,12 @@ pub(super) fn first_difference(
 ) -> AppResult<()> {
     // A mismatch at one depth can disappear at another. Search in order.
     for depth in 1..root.depth {
-        let (reference, engine) = query(root.position, depth)
-            .map_err(|e| format!("Depth {depth} probe of {} failed: {e}", root.position))?;
+        let (reference, engine) = query(root.position, depth).map_err(|e| {
+            e.context(format_args!(
+                "Depth {depth} probe of {} failed",
+                root.position
+            ))
+        })?;
         if depth == 1 {
             listing(out, root, &engine)?;
         }
@@ -91,10 +95,10 @@ pub(super) fn repeat(
     query: &mut impl FnMut(&Position, u8) -> QueryResult,
 ) -> AppResult<bool> {
     let (reference, engine) = query(original.position, original.depth).map_err(|e| {
-        format!(
-            "Repeat of {} at depth {} failed: {e}",
+        e.context(format_args!(
+            "Repeat of {} at depth {} failed",
             original.position, original.depth
-        )
+        ))
     })?;
     if &reference != original.reference {
         return Err(format!(

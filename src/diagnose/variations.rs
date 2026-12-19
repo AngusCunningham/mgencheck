@@ -20,6 +20,9 @@ struct Candidate {
     line: String,
 }
 
+const LOOKBACK: usize = 4;
+const CONTINUATION_LIMIT: usize = 512;
+
 fn moves(position: &Position) -> Vec<String> {
     let board = position.board();
     let mut rows = Vec::new();
@@ -65,19 +68,28 @@ fn candidates(
     setup: Option<(&str, &str)>,
     path: &[String],
 ) -> AppResult<Vec<Candidate>> {
+    // A long generated game can have hundreds of plies. Once the trace
+    // itself covers the lookback window its starting FEN is sufficient.
     let (mut current, lead) = match setup {
-        Some((fen, setup)) => (fen.parse()?, setup),
-        None => (initial.clone(), ""),
+        Some((fen, setup)) if path.len() < LOOKBACK => (fen.parse()?, setup),
+        _ => (initial.clone(), ""),
     };
     let line: Vec<_> = lead
         .split_whitespace()
         .chain(path.iter().map(String::as_str))
         .collect();
-    let mut history = Vec::new();
-    for &uci in &line {
+    let (prefix, line) = line.split_at(line.len().saturating_sub(LOOKBACK));
+    for uci in prefix {
+        current = current.after(uci)?;
+    }
+    let mut history = Vec::with_capacity(line.len());
+    for &uci in line {
         let next = current.after(uci)?;
         history.push(current);
         current = next;
+    }
+    if current.to_string() != original.to_string() {
+        return Err("Replayed moves do not reach the diagnostic FEN".into());
     }
     let mut found = Vec::<Candidate>::new();
     let mut partial = Vec::new();
@@ -104,7 +116,7 @@ fn candidates(
 
     // Prefer another move by the same piece, starting nearest the problem.
     let mut substitutions = Vec::new();
-    for (i, before) in history.iter().enumerate().rev().take(4) {
+    for (i, before) in history.iter().enumerate().rev() {
         for alt in moves(before) {
             if alt != line[i] {
                 substitutions.push((alt[..2] != line[i][..2], i, alt));
@@ -112,15 +124,19 @@ fn candidates(
         }
     }
     substitutions.sort_by_key(|&(different_piece, _, _)| different_piece);
+    let omitted = if prefix.is_empty() { "" } else { "... " };
     for (_, i, alt) in substitutions {
-        let mut changed = line.clone();
+        let mut changed = line.to_vec();
         changed[i] = &alt;
         let result = changed[i..]
             .iter()
             .try_fold(history[i].clone(), |p, uci| p.after(uci));
         // Changing an earlier move can invalidate a later one.
         if let Ok(p) = result
-            && consider(p, format!("{} -> {alt} | {}", line[i], changed.join(" ")))
+            && consider(
+                p,
+                format!("{} -> {alt} | {omitted}{}", line[i], changed.join(" ")),
+            )
         {
             return Ok(found);
         }
@@ -128,7 +144,7 @@ fn candidates(
 
     // A bare FEN may have no known lead-up. Try legal continuations, keeping
     // the same player on move. Bound the search even for very open boards.
-    let mut budget = 512;
+    let mut budget = CONTINUATION_LIMIT;
     'continuations: for first in moves(original) {
         let child = original.after(&first)?;
         for second in moves(&child) {
@@ -231,10 +247,10 @@ pub(super) fn investigate(
     for candidate in &alternatives {
         let pos = &candidate.position;
         let (reference, engine) = query(pos, depth).map_err(|e| {
-            format!(
-                "Variation {} at depth {depth} from {pos}: {e}",
+            e.context(format_args!(
+                "Variation {} at depth {depth} from {pos}",
                 candidate.line
-            )
+            ))
         })?;
         // Legal moves can have different subtree sizes across the boards.
         if reference.contains_key(uci) != original.reference.contains_key(uci) {
@@ -304,4 +320,53 @@ pub(super) fn investigate(
     }
     groups.report(out)?;
     Ok(recap.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_setup_and_trace_use_the_same_last_four_plies() {
+        let game = "e2e4 e7e5 g1f3 b8c6 f1b5 a7a6 b5a4 g8f6";
+        let moves = game.split_whitespace().collect::<Vec<_>>();
+        let replay = |line: &[&str]| {
+            line.iter()
+                .fold(Position::default(), |p, mv| p.after(mv).unwrap())
+        };
+        let original = replay(&moves);
+        let base = replay(&moves[..4]);
+        for split in [2, 4, 6, 8] {
+            let initial = replay(&moves[..split]);
+            let setup = moves[..split].join(" ");
+            let path = moves[split..]
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>();
+            let alternatives = candidates(
+                &original,
+                "d2d3".parse().unwrap(),
+                None,
+                &initial,
+                Some(("startpos", &setup)),
+                &path,
+            )
+            .unwrap();
+            assert_eq!(alternatives.len(), 2);
+            for alt in alternatives {
+                let (_, line) = alt.line.split_once(" | ").unwrap();
+                let tail = line
+                    .trim_start_matches("... ")
+                    .split_whitespace()
+                    .collect::<Vec<_>>();
+                assert_eq!(tail.len(), LOOKBACK);
+                let position = tail
+                    .iter()
+                    .try_fold(base.clone(), |p, mv| p.after(mv))
+                    .unwrap();
+                assert_eq!(position.to_string(), alt.position.to_string());
+                assert_ne!(position.to_string(), original.to_string());
+            }
+        }
+    }
 }

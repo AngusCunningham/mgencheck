@@ -3,15 +3,16 @@ use std::time::{Duration, Instant};
 
 use cozy_chess::{Board, Move, util::display_uci_move};
 
-use crate::divide::Divide;
+use crate::divide::{Divide, QueryError};
 
 /// Count every legal root move, including those with no descendants.
-pub fn divide(board: &Board, depth: u8, timeout: Duration) -> Result<Divide, String> {
+pub fn divide(board: &Board, depth: u8, timeout: Duration) -> Result<Divide, QueryError> {
     let remaining = depth.checked_sub(1).ok_or("A divide needs depth >= 1")?;
     let search = Search {
         started: Instant::now(),
         timeout,
     };
+    search.check_time()?;
     let mut rows = Divide::new();
     let mut root = Vec::new();
     collect_moves(board, &mut root);
@@ -33,19 +34,19 @@ struct Search {
 }
 
 impl Search {
-    fn check_time(&self) -> Result<(), String> {
+    fn check_time(&self) -> Result<(), QueryError> {
         if self.started.elapsed() >= self.timeout {
-            return Err(format!(
+            return Err(QueryError::Timeout(format!(
                 "Internal perft timed out after {:?}. Increase --timeout or reduce --depth.",
                 self.timeout
-            ));
+            )));
         }
         Ok(())
     }
 
     // One reusable move list per remaining ply. Finish generating moves before
     // recursing so the generator's stack frames don't accumulate at high depth.
-    fn count(&self, board: &Board, buffers: &mut [Vec<Move>]) -> Result<u64, String> {
+    fn count(&self, board: &Board, buffers: &mut [Vec<Move>]) -> Result<u64, QueryError> {
         let Some((moves, rest)) = buffers.split_first_mut() else {
             return Ok(1);
         };
@@ -137,6 +138,6 @@ mod tests {
     #[test]
     fn timeout_never_returns_a_partial_divide() {
         let error = divide(&Board::default(), 10, Duration::ZERO).unwrap_err();
-        assert!(error.contains("timed out"));
+        assert!(matches!(error, QueryError::Timeout(_)));
     }
 }

@@ -1,4 +1,5 @@
-//! Run shallow comparisons across all positions before deepening any of them.
+//! Sweep each fixed depth across the suite, then deepen one random board at a time.
+//! All boards in a run share the same report limit and final summary.
 #[cfg(test)]
 mod tests;
 
@@ -7,8 +8,9 @@ use std::io::Write;
 use crate::{
     AppResult,
     diagnose::{self, Options, Root},
-    divide::{Divide, QueryResult, total},
+    divide::{Divide, QueryError, QueryResult, total},
     position::Position,
+    random::{self, PHASES},
 };
 
 struct Case {
@@ -155,20 +157,15 @@ pub(crate) fn test_positions() -> impl Iterator<Item = Position> {
     CASES.iter().map(|case| case.position().unwrap())
 }
 
-struct Seed {
+struct Seed<'a> {
     previous: Option<Divide>,
-    name: &'static str,
+    name: &'a str,
     position: Position,
-    setup: Option<(&'static str, &'static str)>,
+    setup: Option<(&'a str, &'a str)>,
     totals: &'static [u64],
 }
 
-pub fn run(
-    max_depth: u8,
-    options: Options,
-    out: &mut impl Write,
-    query: impl FnMut(&Position, u8) -> QueryResult,
-) -> AppResult<bool> {
+fn benchmarks() -> AppResult<Vec<Seed<'static>>> {
     let mut seeds = Vec::new();
     for case in CASES {
         let position = case
@@ -182,18 +179,267 @@ pub fn run(
             totals: case.totals,
         });
     }
-    writeln!(
-        out,
-        "Testing {} positions at depths 1 through {max_depth}.",
-        seeds.len()
-    )?;
-    search(seeds, max_depth, options, out, query)
+    Ok(seeds)
+}
+
+pub struct Plan {
+    pub include_suite: bool,
+    pub random_positions: Option<usize>,
+    pub max_depth: u8,
+}
+
+/// One run shares the issue budget across the fixed suite and every
+/// generated board. A single user FEN may spend it all on one trace.
+struct Run<'a> {
+    max_depth: u8,
+    per_position: Options<'a>,
+    limit: usize,
+    summary: RunSummary,
+}
+
+pub fn run(
+    plan: Plan,
+    options: Options<'_>,
+    out: &mut impl Write,
+    query: impl FnMut(&Position, u8) -> QueryResult,
+) -> AppResult<bool> {
+    let mut run = Run::new(plan.max_depth, options);
+    if options.trace_limit != usize::MAX {
+        run.per_position.trace_limit = 1;
+    }
+    let result = run.test_positions(plan, out, query);
+    run.finish(out, result)
+}
+
+impl<'a> Run<'a> {
+    fn new(max_depth: u8, options: Options<'a>) -> Self {
+        Self {
+            max_depth,
+            per_position: options,
+            limit: options.trace_limit,
+            summary: RunSummary::default(),
+        }
+    }
+
+    fn limit_reached(&self) -> bool {
+        self.summary.reported >= self.limit
+    }
+
+    fn finish(&self, out: &mut impl Write, result: AppResult<()>) -> AppResult<bool> {
+        if result.is_ok() && self.limit_reached() {
+            let noun = if self.limit == 1 {
+                "position"
+            } else {
+                "positions"
+            };
+            writeln!(out, "Run limit reached ({} diagnostic {noun}).", self.limit)?;
+        }
+        self.summary.print(out)?;
+        if self.summary.timeouts > 0 {
+            writeln!(
+                out,
+                "Random positions cut short by timeout: {}.",
+                self.summary.timeouts
+            )?;
+        }
+        result.map_err(|e| {
+            format!(
+                "Run incomplete after {} matching comparisons. {e}",
+                self.summary.passed
+            )
+        })?;
+        if self.summary.timeouts > 0 && self.summary.reported == 0 {
+            return Err("Run incomplete because of timeouts.".into());
+        }
+        Ok(self.summary.reported == 0)
+    }
+
+    fn test_positions(
+        &mut self,
+        plan: Plan,
+        out: &mut impl Write,
+        mut query: impl FnMut(&Position, u8) -> QueryResult,
+    ) -> AppResult<()> {
+        let depth = self.max_depth;
+        if plan.include_suite {
+            let seeds = benchmarks()?;
+            writeln!(
+                out,
+                "Testing {} positions at depths 1 through {depth}.",
+                seeds.len()
+            )?;
+            self.sweep(seeds, out, &mut query)?;
+            if self.summary.reported == 0 {
+                writeln!(
+                    out,
+                    "All {} suite comparisons matched.",
+                    self.summary.passed
+                )?;
+            }
+        }
+        if self.limit_reached() || plan.random_positions == Some(0) {
+            return Ok(());
+        }
+
+        self.random_positions(plan.random_positions, out, query)
+    }
+
+    fn random_positions(
+        &mut self,
+        count: Option<usize>,
+        out: &mut impl Write,
+        mut query: impl FnMut(&Position, u8) -> QueryResult,
+    ) -> AppResult<()> {
+        writeln!(
+            out,
+            "Testing random positions at depths 1 through {}.",
+            self.max_depth
+        )?;
+        if count.is_none() {
+            writeln!(out, "Continuous random testing. Press Ctrl+C to stop.")?;
+        }
+        let mut rng = fastrand::Rng::new();
+        for (index, phase) in PHASES.into_iter().cycle().enumerate() {
+            if count == Some(index) || self.limit_reached() {
+                break;
+            }
+            let sample = random::generate(phase, &mut rng)?;
+            let name = format!("Random {} / {phase:?}", index + 1);
+            writeln!(out, "\n{name} | FEN: {}", sample.position)?;
+            let seed = Seed {
+                previous: None,
+                name: &name,
+                position: sample.position,
+                setup: Some(("startpos", &sample.moves)),
+                totals: &[],
+            };
+            if let Err(error) = self.sweep(vec![seed], out, &mut query) {
+                if !is_timeout(error.as_ref()) {
+                    return Err(error);
+                }
+                self.summary.timeouts += 1;
+                writeln!(out, "Skipping remaining checks for {name}. {error}")?;
+            }
+        }
+        if self.summary.reported == 0 && self.summary.timeouts == 0 {
+            writeln!(out, "All {} comparisons matched.", self.summary.passed)?;
+        }
+        Ok(())
+    }
+
+    /// Advance only positions that matched every shallower depth.
+    fn sweep(
+        &mut self,
+        mut active: Vec<Seed<'_>>,
+        out: &mut impl Write,
+        mut query: impl FnMut(&Position, u8) -> QueryResult,
+    ) -> AppResult<()> {
+        for depth in 1..=self.max_depth {
+            let mut next = Vec::new();
+            for mut seed in active {
+                if self.check_depth(&mut seed, depth, out, &mut query)? {
+                    next.push(seed);
+                }
+                if self.limit_reached() {
+                    return Ok(());
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            active = next;
+        }
+        Ok(())
+    }
+
+    /// True if the next depth can still tell us something about this board.
+    fn check_depth(
+        &mut self,
+        seed: &mut Seed<'_>,
+        depth: u8,
+        out: &mut impl Write,
+        query: &mut impl FnMut(&Position, u8) -> QueryResult,
+    ) -> AppResult<bool> {
+        let summary = &mut self.summary;
+        let name = seed.name;
+        let position = &seed.position;
+        write!(out, "Depth {depth} | {name} ... ")?;
+        out.flush()?;
+        let (reference, engine) = query(position, depth)
+            .map_err(|e| e.context(format_args!("{name} at depth {depth} from {position}")))?;
+        let nodes = total(&reference);
+        if let Some(&published) = seed.totals.get(usize::from(depth - 1))
+            && nodes != u128::from(published)
+        {
+            return Err(format!(
+                "Reference self-check failed for {name} at depth {depth}: expected {published}, got {nodes} from {position}"
+            ).into());
+        }
+
+        if reference == engine {
+            summary.passed += 1;
+            writeln!(out, "matched ({} moves, {nodes} nodes)", reference.len())?;
+            if self.per_position.verbose {
+                writeln!(out, "FEN: {position}")?;
+                for (mv, n) in &reference {
+                    writeln!(out, "  {mv}  {n} each")?;
+                }
+            }
+            if nodes == 0 {
+                writeln!(out, "No remaining paths to deepen.")?;
+                return Ok(false);
+            }
+            seed.previous = Some(reference);
+            return Ok(true);
+        }
+
+        writeln!(out, "mismatch.")?;
+        if seed.previous.as_ref() == Some(&engine) {
+            diagnose::report_depth_match(out, depth - 1)?;
+        }
+        let root = Root {
+            position: seed.position.clone(),
+            depth,
+            rows: (reference, engine),
+            progressive: true,
+            setup: seed.setup,
+        };
+        let before = summary.reported;
+        let result = diagnose::trace(root, self.per_position, out, query, |issue| {
+            summary.record(name, depth, issue)
+        });
+        if let Err(error) = &result
+            && summary.reported == before
+        {
+            // The root mismatch is established even if the next
+            // measurement fails before the first diagnosis completes.
+            let reason = if is_timeout(error.as_ref()) {
+                "timed out"
+            } else {
+                "incomplete"
+            };
+            summary.record(
+                name,
+                depth,
+                format!("mismatch, investigation {reason}\n    FEN: {position}"),
+            );
+        }
+        result?;
+        Ok(false)
+    }
+}
+
+fn is_timeout(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(
+        error.downcast_ref::<QueryError>(),
+        Some(QueryError::Timeout(_))
+    )
 }
 
 pub fn deepen(
     position: Position,
     max_depth: Option<u8>,
-    options: Options,
+    options: Options<'_>,
     out: &mut impl Write,
     query: impl FnMut(&Position, u8) -> QueryResult,
 ) -> AppResult<bool> {
@@ -205,13 +451,17 @@ pub fn deepen(
         setup: None,
         totals: &[],
     };
-    search(
-        vec![seed],
-        max_depth.unwrap_or(u8::MAX),
-        options,
-        out,
-        query,
-    )
+    let mut run = Run::new(max_depth.unwrap_or(u8::MAX), options);
+    let result = run.sweep(vec![seed], out, query);
+    let matched = run.finish(out, result)?;
+    if matched {
+        writeln!(
+            out,
+            "All move counts match through depth {}.",
+            run.summary.passed
+        )?;
+    }
+    Ok(matched)
 }
 
 /// One bounded recap shared by all depths, including partially completed traces.
@@ -219,6 +469,7 @@ pub fn deepen(
 struct RunSummary {
     passed: usize,
     reported: usize,
+    timeouts: usize,
     examples: Vec<String>,
 }
 
@@ -248,108 +499,4 @@ impl RunSummary {
         }
         Ok(())
     }
-}
-
-fn search(
-    seeds: Vec<Seed>,
-    max_depth: u8,
-    options: Options,
-    out: &mut impl Write,
-    query: impl FnMut(&Position, u8) -> QueryResult,
-) -> AppResult<bool> {
-    let suite = seeds.len() > 1;
-    let mut summary = RunSummary::default();
-    let result = sweep(seeds, max_depth, options, out, query, &mut summary);
-    summary.print(out)?;
-    let passed = summary.passed;
-    result.map_err(|e| format!("Run incomplete after {passed} matching comparisons. {e}"))?;
-    if summary.reported == 0 {
-        if suite {
-            writeln!(out, "All {passed} suite comparisons matched.")?;
-        } else {
-            writeln!(out, "All move counts match through depth {passed}.")?;
-        }
-    }
-    Ok(summary.reported == 0)
-}
-
-/// Advance only positions that matched every shallower depth. Normally a
-/// suite takes one example per position, sharing the budget across cases.
-fn sweep(
-    mut active: Vec<Seed>,
-    max_depth: u8,
-    options: Options,
-    out: &mut impl Write,
-    mut query: impl FnMut(&Position, u8) -> QueryResult,
-    summary: &mut RunSummary,
-) -> AppResult<()> {
-    let mut per_position = options;
-    if active.len() > 1 && options.trace_limit != usize::MAX {
-        per_position.trace_limit = 1;
-    }
-    for depth in 1..=max_depth {
-        let mut next = Vec::new();
-        for mut seed in active {
-            let name = seed.name;
-            let position = &seed.position;
-            write!(out, "Depth {depth} | {name} ... ")?;
-            out.flush()?;
-            let (reference, engine) = query(position, depth)
-                .map_err(|e| format!("{name} at depth {depth} from {position}: {e}"))?;
-            let nodes = total(&reference);
-            if let Some(&published) = seed.totals.get(usize::from(depth - 1))
-                && nodes != u128::from(published)
-            {
-                return Err(format!(
-                    "Reference self-check failed for {name} at depth {depth}: expected {published}, got {nodes} from {position}"
-                ).into());
-            }
-
-            if reference == engine {
-                summary.passed += 1;
-                writeln!(out, "matched ({} moves, {nodes} nodes)", reference.len())?;
-                if options.verbose {
-                    writeln!(out, "FEN: {position}")?;
-                    for (mv, n) in &reference {
-                        writeln!(out, "  {mv}  {n} each")?;
-                    }
-                }
-                if nodes > 0 {
-                    seed.previous = Some(reference);
-                    next.push(seed);
-                } else {
-                    writeln!(out, "No remaining paths to deepen.")?;
-                }
-                continue;
-            }
-
-            writeln!(out, "mismatch.")?;
-            if seed.previous.as_ref() == Some(&engine) {
-                diagnose::report_depth_match(out, depth - 1)?;
-            }
-            let root = Root {
-                position: seed.position,
-                depth,
-                rows: (reference, engine),
-                progressive: true,
-                setup: seed.setup,
-            };
-            diagnose::trace(root, per_position, out, &mut query, |issue| {
-                summary.record(name, depth, issue)
-            })?;
-            if summary.reported >= options.trace_limit {
-                writeln!(
-                    out,
-                    "Run limit reached ({} diagnostic positions).",
-                    options.trace_limit
-                )?;
-                return Ok(());
-            }
-        }
-        if next.is_empty() {
-            break;
-        }
-        active = next;
-    }
-    Ok(())
 }
